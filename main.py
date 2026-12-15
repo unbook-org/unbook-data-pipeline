@@ -17,6 +17,11 @@ def main():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
+        "--ide",
+        action="store_true",
+        help="Abre a interface web (Scraper IDE) para executar e inspecionar os scrappers",
+    )
+    parser.add_argument(
         "--source",
         choices=["sigaa", "sigaa-curriculos", "social", "legacy", "db", "all"],
         default="all",
@@ -62,6 +67,11 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if args.ide:
+        from ide import start_ide
+        start_ide()
+        return
 
     logger.info("=========================================")
     logger.info(" INICIANDO UNBOOK 2.0 DATA PIPELINE    ")

@@ -171,12 +171,34 @@ def clean_sigaa_class_record(item: dict[str, Any]) -> dict[str, Any]:
     else:
         location = loc_raw or None
 
-    docente_raw = item.get("docente") or ""
-    docente_raw = re.sub(r"\s*\(\d+h\)", "", docente_raw).strip()
-    if "A DEFINIR" in docente_raw.upper() or not docente_raw:
-        docente = None
+    raw_docentes = item.get("docentes")
+    docentes_candidatos: list[str] = []
+
+    if isinstance(raw_docentes, list):
+        for entry in raw_docentes:
+            if entry:
+                docentes_candidatos.extend(
+                    re.sub(r"\(\s*\d+\s*h\s*\)", "\n", str(entry), flags=re.IGNORECASE).splitlines()
+                )
     else:
-        docente = clean_professor_name(docente_raw)
+        docente_raw = str(item.get("docente") or "")
+        if docente_raw:
+            docente_raw = re.sub(r"\(\s*\d+\s*h\s*\)", "\n", docente_raw, flags=re.IGNORECASE)
+            docentes_candidatos.extend(docente_raw.splitlines())
+
+    docentes: list[str] = []
+    vistos_docentes: set[str] = set()
+    for candidato in docentes_candidatos:
+        limpo = limpar_espacos(candidato)
+        if not limpo or "A DEFINIR" in limpo.upper():
+            continue
+        nome_normalizado = clean_professor_name(limpo)
+        chave = nome_normalizado.upper()
+        if nome_normalizado and chave not in vistos_docentes:
+            vistos_docentes.add(chave)
+            docentes.append(nome_normalizado)
+
+    docente = docentes[0] if docentes else None
 
     departamento = limpar_espacos(item.get("departamento") or "")
 
@@ -188,6 +210,7 @@ def clean_sigaa_class_record(item: dict[str, Any]) -> dict[str, Any]:
         "location": location,
         "vacancies": int(vagas),
         "docente": docente,
+        "docentes": docentes,
         "departamento": departamento,
     }
 
