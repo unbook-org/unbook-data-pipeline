@@ -517,7 +517,15 @@ def loader_turmas_supabase(
     materia_map = {row[0]: row[1] for row in cursor.fetchall()}
 
     cursor.execute("SELECT UPPER(TRIM(nome_completo)), id FROM professores;")
-    prof_map = {row[0]: row[1] for row in cursor.fetchall()}
+    prof_rows = cursor.fetchall()
+    prof_map = {row[0]: row[1] for row in prof_rows}
+    prof_map_norm = {
+        unicodedata.normalize("NFKD", row[0]).encode("ASCII", "ignore").decode("utf-8"): row[1]
+        for row in prof_rows
+    }
+
+    cursor.execute("SELECT to_regclass('public.turmas_professores') IS NOT NULL;")
+    has_turmas_professores = bool(cursor.fetchone()[0])
 
     cursor.execute("SELECT UPPER(TRIM(nome)), id FROM departamentos;")
     depto_map = {row[0]: row[1] for row in cursor.fetchall()}
@@ -579,10 +587,41 @@ def loader_turmas_supabase(
             horario_bruto = EXCLUDED.horario_bruto,
             local_sala = EXCLUDED.local_sala,
             vagas_ofertadas = EXCLUDED.vagas_ofertadas,
-            vagas_ocupadas = EXCLUDED.vagas_ocupadas;
+            vagas_ocupadas = EXCLUDED.vagas_ocupadas
+        RETURNING id;
     """
 
-    payloads = []
+    def _resolve_prof_ids(turma_dict: dict[str, Any]) -> list[str]:
+        raw_list = turma_dict.get("docentes")
+        candidatos: list[str] = []
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if entry:
+                    candidatos.extend(
+                        re.sub(r"\(\s*\d+\s*h\s*\)", "\n", str(entry), flags=re.IGNORECASE).splitlines()
+                    )
+        else:
+            raw_single = str(turma_dict.get("docente") or "")
+            if raw_single:
+                raw_single = re.sub(r"\(\s*\d+\s*h\s*\)", "\n", raw_single, flags=re.IGNORECASE)
+                candidatos.extend(raw_single.splitlines())
+
+        ids_encontrados: list[str] = []
+        vistos: set[str] = set()
+        for nome_cand in candidatos:
+            nome_upper = re.sub(r"\s+", " ", nome_cand).strip().upper()
+            if not nome_upper or "A DEFINIR" in nome_upper:
+                continue
+            pid = prof_map.get(nome_upper)
+            if not pid:
+                nome_norm = unicodedata.normalize("NFKD", nome_upper).encode("ASCII", "ignore").decode("utf-8")
+                pid = prof_map_norm.get(nome_norm)
+            if pid and pid not in vistos:
+                vistos.add(pid)
+                ids_encontrados.append(pid)
+        return ids_encontrados
+
+    payloads: list[tuple[tuple[Any, ...], list[str]]] = []
     skipped = 0
     for t in data_turmas:
         c_code = (t.get("course_code") or "").strip().upper()
@@ -591,8 +630,8 @@ def loader_turmas_supabase(
             skipped += 1
             continue
 
-        docente = (t.get("docente") or "").strip().upper()
-        professor_id = prof_map.get(docente) if docente else None
+        professor_ids = _resolve_prof_ids(t)
+        professor_id = professor_ids[0] if professor_ids else None
 
         cod_turma = (t.get("class_code") or "01").strip()[:10]
         horario = (t.get("schedules_raw") or "A DEFINIR").strip()[:100]
@@ -601,36 +640,53 @@ def loader_turmas_supabase(
 
         semestre_val = str(t.get("semestre") or t.get("periodo") or semestre).strip()
         payloads.append((
-            str(uuid.uuid4()),
-            materia_id,
-            professor_id,
-            semestre_val,
-            cod_turma,
-            horario,
-            local,
-            vagas,
-            0,
+            (
+                str(uuid.uuid4()),
+                materia_id,
+                professor_id,
+                semestre_val,
+                cod_turma,
+                horario,
+                local,
+                vagas,
+                0,
+            ),
+            professor_ids,
         ))
 
-    # 4. Inserção em lotes (batch) com execute_batch
+    # 4. Inserção/atualização das turmas e vínculo N:N em turmas_professores
     erros = 0
     sucesso = 0
-    try:
-        execute_batch(cursor, sql_upsert_turma, payloads, page_size=batch_size)
-        conn.commit()
-        sucesso = len(payloads)
-        print(f"✅ {sucesso} turmas inseridas/atualizadas com sucesso!")
-    except Exception as batch_err:
-        conn.rollback()
-        print(f"⚠️ Erro no lote ({batch_err}). Tentando individualmente...")
-        for p in payloads:
-            try:
-                cursor.execute(sql_upsert_turma, p)
+    vinculos_m2m = 0
+    for idx, (turma_params, prof_ids) in enumerate(payloads, 1):
+        try:
+            cursor.execute(sql_upsert_turma, turma_params)
+            row = cursor.fetchone()
+            turma_id = row[0] if row else turma_params[0]
+
+            if has_turmas_professores:
+                cursor.execute("DELETE FROM turmas_professores WHERE turma_id = %s;", (turma_id,))
+                for pid in prof_ids:
+                    cursor.execute(
+                        """
+                        INSERT INTO turmas_professores (turma_id, professor_id)
+                        VALUES (%s, %s)
+                        ON CONFLICT (turma_id, professor_id) DO NOTHING;
+                        """,
+                        (turma_id, pid),
+                    )
+                    vinculos_m2m += 1
+
+            sucesso += 1
+            if idx % batch_size == 0:
                 conn.commit()
-                sucesso += 1
-            except Exception as single_err:
-                conn.rollback()
-                erros += 1
+        except Exception as single_err:
+            conn.rollback()
+            erros += 1
+            logger.warning(f"Erro ao salvar turma {turma_params[4]}: {single_err}")
+
+    conn.commit()
+    print(f"✅ {sucesso} turmas inseridas/atualizadas ({vinculos_m2m} vínculos em turmas_professores)!")
 
     cursor.close()
     conn.close()

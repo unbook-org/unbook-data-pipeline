@@ -44,9 +44,43 @@ def extrair_inteiro(texto: str) -> int:
     return int(match.group()) if match else 0
 
 
+def extrair_docentes(celula_ou_texto: Any) -> List[str]:
+    """
+    Extrai e normaliza uma lista de docentes a partir da célula HTML ou texto do SIGAA.
+    Lida com múltiplos professores separados por <br>, quebras de linha ou carga horária (ex: '(30h)').
+    """
+    if celula_ou_texto is None:
+        return []
+
+    if hasattr(celula_ou_texto, "get_text"):
+        bruto = celula_ou_texto.get_text(separator="\n", strip=True)
+    else:
+        bruto = str(celula_ou_texto)
+
+    if not bruto:
+        return []
+
+    # Insere quebra de linha após qualquer marcador de carga horária "(30h)" caso venham na mesma linha
+    bruto = re.sub(r"\(\s*\d+\s*h\s*\)", "\n", bruto, flags=re.IGNORECASE)
+
+    docentes: List[str] = []
+    vistos = set()
+    for linha in bruto.splitlines():
+        nome = limpar_espacos(linha)
+        if not nome or "A DEFINIR" in nome.upper():
+            continue
+        chave = nome.upper()
+        if chave not in vistos:
+            vistos.add(chave)
+            docentes.append(nome)
+
+    return docentes
+
+
 def limpar_docentes(texto: str) -> str:
-    """Remove a carga horária embutida no nome do docente (ex: 'RODRIGO HADDAD (45h)' -> 'RODRIGO HADDAD')."""
-    return re.sub(r"\s*\(\d+h\)", "", texto).strip()
+    """Mantida para compatibilidade: retorna o primeiro docente limpo ou string vazia."""
+    lista = extrair_docentes(texto)
+    return lista[0] if lista else ""
 
 
 def limpar_espacos(texto: str) -> str:
@@ -95,7 +129,8 @@ def parse_turmas(html: str, nome_depto: str) -> List[Dict[str, Any]]:
                 cols = row.find_all("td")
                 if len(cols) >= 6 and current_course_code:
                     class_code = cols[0].get_text(strip=True)
-                    docente = limpar_docentes(cols[2].get_text(strip=True))
+                    docentes = extrair_docentes(cols[2])
+                    docente = docentes[0] if docentes else ""
 
                     # Remove datas em parênteses do horário: '24M34 (12/08/2026 - 15/12/2026)' -> '24M34'
                     schedules_raw = cols[3].get_text(strip=True).split("(")[0].strip()
@@ -127,6 +162,7 @@ def parse_turmas(html: str, nome_depto: str) -> List[Dict[str, Any]]:
                         "location": location,
                         "vacancies": vacancies,
                         "docente": docente,
+                        "docentes": docentes,
                         "departamento": nome_depto,
                     })
 
